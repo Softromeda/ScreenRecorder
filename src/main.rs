@@ -157,12 +157,11 @@ fn main() -> eframe::Result<()> {
         // resizing it would only leave empty space.
         .with_maximize_button(false)
         .with_resizable(false)
-        .with_icon(util::app_icon());
-    // `--tray` is passed when started with Windows: begin hidden in the notification area,
-    // provided the tray icon is enabled (otherwise the window could not be reached).
-    if args.iter().any(|a| a == "--tray") && settings::Settings::load().tray_icon {
-        viewport = viewport.with_visible(false);
-    }
+        .with_icon(util::app_icon())
+        // Created hidden and shown by the app once the theme from the settings has been applied
+        // to the title bar (see `App::reveal_at_startup`). When started with Windows (`--tray`)
+        // and the tray icon is enabled, it stays hidden in the notification area.
+        .with_visible(false);
     let position = geometry::centered_on_primary(size.into());
     log::debug!("initial window position: {position:?}");
     if let Some(pos) = position {

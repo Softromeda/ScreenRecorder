@@ -187,6 +187,16 @@ pub struct App {
     /// The layout, detailed-mode flag and drawing-row flag last applied to the native window;
     /// the window is only reconfigured when one of them changes.
     applied: Option<(Layout, bool, bool)>,
+    /// Frames left before the main window, created hidden, is shown for the first time.
+    ///
+    /// See [`App::reveal_at_startup`]; `None` once the window has been shown (or when it starts
+    /// hidden in the notification area).
+    startup_reveal: Option<u8>,
+    /// Frames left before the title bar colours are set and the window frame is redrawn.
+    ///
+    /// See [`App::refresh_title_bar`]; scheduled whenever the decorated window is shown or the
+    /// theme changes, `None` when nothing is pending.
+    title_bar_refresh: Option<u8>,
     /// Drawing on the screen while recording (created when first used).
     overlay: Option<crate::overlay::DrawOverlay>,
     /// The desktop icons are hidden by us at the moment.
@@ -289,6 +299,8 @@ impl App {
             phase: Phase::Idle,
             layout: Layout::Panel,
             applied: None,
+            startup_reveal: None,
+            title_bar_refresh: None,
             overlay: None,
             marker_flash: None,
             confirm_discard: None,
@@ -654,6 +666,7 @@ impl App {
         if self.applied_theme != Some(self.settings.theme) {
             ctx.set_theme(self.settings.theme.preference());
             self.applied_theme = Some(self.settings.theme);
+            self.title_bar_refresh = Some(TITLE_BAR_REFRESH_FRAMES);
         }
         // No explicit choice means "follow the Windows display language".
         let lang = self
@@ -1122,8 +1135,16 @@ impl App {
                 {
                     ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
                 }
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                if previous.is_none() {
+                    // First layout: the window was created hidden; show it a little later.
+                    self.startup_reveal = Some(STARTUP_REVEAL_FRAMES);
+                    ctx.request_repaint();
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    // The title bar was just added back: make sure it is drawn in the theme.
+                    self.title_bar_refresh = Some(TITLE_BAR_REFRESH_FRAMES);
+                }
             }
             Layout::Bar => {
                 // Place the control bar next to the recorded area without taking focus from
@@ -1144,6 +1165,32 @@ impl App {
             Layout::Hidden => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
         }
         self.applied = Some(want);
+    }
+
+    /// Shows the main window for the first time, a few frames after start-up.
+    ///
+    /// The window is created hidden (see `main`). On its first frame egui applies the theme from
+    /// the settings to the native title bar. When that theme differs from the Windows app theme,
+    /// changing it on a window that is already visible (and not yet focused) can leave the title
+    /// bar half repainted: dark, with a light box behind the title. Waiting until the theme has
+    /// been applied means Windows draws the title bar once, in the right colours.
+    fn reveal_at_startup(&mut self, ctx: &egui::Context) {
+        let Some(frames) = self.startup_reveal else {
+            return;
+        };
+        if self.layout != Layout::Panel {
+            // Something else (e.g. a hotkey) changed the layout first; it shows the window.
+            self.startup_reveal = None;
+        } else if frames == 0 {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.startup_reveal = None;
+            self.title_bar_refresh = Some(TITLE_BAR_REFRESH_FRAMES);
+        } else {
+            // A hidden window receives no input, so keep frames coming until it is shown.
+            self.startup_reveal = Some(frames - 1);
+            ctx.request_repaint();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2674,6 +2721,85 @@ impl App {
     }
 
     #[cfg(windows)]
+    /// Makes the native title bar match the program's theme once the window is visible.
+    ///
+    /// egui switches the title bar between light and dark when the window is created or the
+    /// theme changes, but Windows sometimes repaints only part of it: when the program's theme
+    /// differs from the Windows app theme, the title bar can stay dark with a light box behind the
+    /// title. A few frames after the decorated window is shown, this sets the title bar's
+    /// dark-mode attribute directly and forces Windows to redraw the whole frame.
+    fn refresh_title_bar(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(frames) = self.title_bar_refresh else {
+            return;
+        };
+        if self.layout != Layout::Panel || self.startup_reveal.is_some() {
+            // No title bar right now (or not shown yet): wait until there is one.
+            return;
+        }
+        if frames > 0 {
+            self.title_bar_refresh = Some(frames - 1);
+            ctx.request_repaint();
+            return;
+        }
+        self.title_bar_refresh = None;
+        let Ok(h) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(w) = h.as_raw() else {
+            return;
+        };
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Gdi::{
+            RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SendMessageW, SetWindowPos, WM_NCACTIVATE,
+        };
+        let hwnd = HWND(w.hwnd.get() as _);
+        let dark = windows::core::BOOL::from(ctx.theme() == egui::Theme::Dark);
+        // SAFETY: hwnd is the live root window handle provided by eframe, and `dark` outlives
+        // the call that reads it.
+        unsafe {
+            if let Err(e) = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                std::ptr::from_ref(&dark).cast(),
+                size_of::<windows::core::BOOL>() as u32,
+            ) {
+                log::debug!("could not set the title bar theme: {e}");
+            }
+            // Recalculate and repaint the non-client area (title bar and borders).
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+            );
+            // Windows only repaints the caption fully when its active state changes, and a
+            // message that repeats the current state is ignored. The glitch appears when the
+            // window starts without focus, so flip the caption to the opposite state and back
+            // to the real one. This does not move the keyboard focus.
+            let active = GetForegroundWindow() == hwnd;
+            let flag = |on: bool| WPARAM(usize::from(on));
+            SendMessageW(hwnd, WM_NCACTIVATE, Some(flag(!active)), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_NCACTIVATE, Some(flag(active)), Some(LPARAM(0)));
+        }
+    }
+
+    #[cfg(windows)]
     /// Hides the main window from screen capture only while it is the recording control bar.
     ///
     /// The bar therefore never appears in recordings, but the window stays visible to
@@ -2712,16 +2838,20 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick(ctx);
         self.apply_layout(ctx);
+        self.reveal_at_startup(ctx);
     }
 
     /// Draws the main window according to the current [`Layout`], then the secondary windows
     /// (Options, Timer, tools, library and editor).
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         #[cfg(windows)]
-        self.update_capture_exclusion(frame);
+        {
+            self.update_capture_exclusion(frame);
+            self.refresh_title_bar(&ctx, frame);
+        }
         #[cfg(not(windows))]
         let _ = frame;
-        let ctx = ui.ctx().clone();
 
         match self.layout {
             Layout::Overlay(_) => {
@@ -2999,6 +3129,15 @@ fn window_region(mut r: CaptureRegion) -> CaptureRegion {
 
 /// Horizontal padding, in logical points, between the control bar's edges and its buttons.
 const BAR_MARGIN_X: f32 = 10.0;
+
+/// Frames to wait after the first layout before showing the main window, so that the theme sent
+/// to the native window on the first frame has been applied (see [`App::reveal_at_startup`]).
+const STARTUP_REVEAL_FRAMES: u8 = 2;
+
+/// Frames to wait after the decorated window is shown, or the theme changes, before the title
+/// bar colours are set and the frame is redrawn (see [`App::refresh_title_bar`]), so that the
+/// window is on screen and egui's own theme change has been processed.
+const TITLE_BAR_REFRESH_FRAMES: u8 = 3;
 
 /// Returns the control bar's starting size in logical points: one row, or two when the drawing
 /// tools are shown, scaled by the control bar size setting. The width is then fitted to the
